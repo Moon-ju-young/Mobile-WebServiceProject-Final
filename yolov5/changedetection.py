@@ -9,7 +9,6 @@ from dotenv import load_dotenv
 load_dotenv(pathlib.Path(__file__).resolve().parent / '.env')
 
 class ChangeDetection:
-    result_prev = []
     HOST= 'https://amymoon07.pythonanywhere.com' # 'http://127.0.0.1:8000'
     username= os.getenv('DJANGO_USERNAME')
     password = os.getenv('DJANGO_PASSWORD')
@@ -17,13 +16,14 @@ class ChangeDetection:
     title = ''
     text = ''
      
-    DELAY = 1.0           # 최소 전송 간격 (1초 딜레이)
-    last_sent_time = 0.0  # 마지막 전송 시각 기록
+    PHONE_HOLD_DURATION = 3.0  # 휴대폰 연속 감지 기준 시간 (3초)
 
     def __init__(self, names):
-        self.result_prev = [0 for i in range(len(names))]
-        self.last_sent_time = 0.0  # 인스턴스 변수로 확실하게 초기화
-        self.DELAY = 1.0           # 1초 대기 설정
+        items = list(names.items()) if isinstance(names, dict) else list(enumerate(names))
+        self.person_idx = next((i for i, n in items if n == 'person'), None)
+        self.phone_idx = next((i for i, n in items if n in ('cell phone', 'phone')), None)
+        self.phone_start_time = None
+        self.phone_sent = False
         res = requests.post(self.HOST + '/api-token-auth/', {
             'username': self.username,
             'password': self.password,
@@ -33,30 +33,26 @@ class ChangeDetection:
         print(self.token)
 
     def add(self, names, detected_current, save_dir, image):
-        self.title = ''
-        self.text = ''
-        change_flag = 0 #변화 감지 플레그
-        i = 0
-        while i < len(self.result_prev):
-            if self.result_prev[i]==0 and detected_current[i]==1 :
-                change_flag = 1
-                self.title = names[i]
-                self.text += names[i] + ", "
-            i += 1
+        has_person = self.person_idx is not None and detected_current[self.person_idx] == 1
+        has_phone = self.phone_idx is not None and detected_current[self.phone_idx] == 1
 
-        self.result_prev = detected_current[:] # 객체 검출 상태 저장
+        if not (has_person and has_phone):
+            self.phone_start_time = None
+            self.phone_sent = False
+            return
 
-        if change_flag == 1:
-            current_time = time.time()
-            elapsed = current_time - self.last_sent_time
-            
-            # 1초 이상 지났을 때만 전송 
-            if elapsed >= self.DELAY:
-                self.last_sent_time = current_time
-                print(f"[Sent] {elapsed:.2f}s elapsed since last send")
-                self.send(save_dir, image)
-            else:
-                print(f"[Skipped - Cooldown] {elapsed:.2f}s elapsed (< 1.0s)")
+        current_time = time.time()
+        if self.phone_start_time is None:
+            self.phone_start_time = current_time
+            return
+
+        phone_duration = current_time - self.phone_start_time
+        if phone_duration >= self.PHONE_HOLD_DURATION and not self.phone_sent:
+            self.title = names[self.phone_idx]
+            self.text = f"person, {names[self.phone_idx]} ({phone_duration:.1f}s)"
+            self.phone_sent = True
+            print(f"[Sent] person + {names[self.phone_idx]} detected for {phone_duration:.2f}s")
+            self.send(save_dir, image)
 
     def send(self, save_dir, image):
         now= datetime.now()
