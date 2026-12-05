@@ -35,6 +35,12 @@ android {
             .removeSurrounding("\"")
             .removeSurrounding("'")
         buildConfigField("String", "DJANGO_TOKEN", "\"$djangoToken\"")
+
+        val wsUrl = localProperties.getProperty("WS_URL", "")
+            .trim()
+            .removeSurrounding("\"")
+            .removeSurrounding("'")
+        buildConfigField("String", "WS_URL", "\"$wsUrl\"")
     }
 
     buildTypes {
@@ -54,6 +60,7 @@ android {
 dependencies {
     implementation(libs.appcompat)
     implementation(libs.material)
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
     testImplementation(libs.junit)
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.ext.junit)

@@ -1,8 +1,11 @@
 import os
 import cv2
 import time
+import asyncio
 import pathlib
+import threading
 import requests
+import websockets
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -17,6 +20,7 @@ class ChangeDetection:
     text = ''
      
     PHONE_HOLD_DURATION = 3.0  # 휴대폰 연속 감지 기준 시간 (3초)
+    WS_PORT = 8765             # WebSocket 알림 서버 포트
 
     def __init__(self, names):
         items = list(names.items()) if isinstance(names, dict) else list(enumerate(names))
@@ -24,6 +28,10 @@ class ChangeDetection:
         self.phone_idx = next((i for i, n in items if n in ('cell phone', 'phone')), None)
         self.phone_start_time = None
         self.phone_sent = False
+        self.ws_clients = set()
+        self.ws_loop = None
+        threading.Thread(target=self._start_ws_server, daemon=True).start()
+
         res = requests.post(self.HOST + '/api-token-auth/', {
             'username': self.username,
             'password': self.password,
@@ -31,6 +39,24 @@ class ChangeDetection:
         res.raise_for_status()
         self.token = res.json()['token'] #토큰 저장
         print(self.token)
+
+    def _start_ws_server(self):
+        async def handler(websocket):
+            self.ws_clients.add(websocket)
+            print(f"[WebSocket] Client connected ({len(self.ws_clients)} active)")
+            try:
+                await websocket.wait_closed()
+            finally:
+                self.ws_clients.discard(websocket)
+                print(f"[WebSocket] Client disconnected ({len(self.ws_clients)} active)")
+
+        async def main():
+            self.ws_loop = asyncio.get_running_loop()
+            async with websockets.serve(handler, "0.0.0.0", self.WS_PORT):
+                print(f"[WebSocket] Server running on ws://0.0.0.0:{self.WS_PORT}")
+                await asyncio.Future()
+
+        asyncio.run(main())
 
     def add(self, names, detected_current, save_dir, image):
         has_person = self.person_idx is not None and detected_current[self.person_idx] == 1
@@ -70,6 +96,11 @@ class ChangeDetection:
         cv2.putText(dst, time_str, (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 255), 2)
         cv2.imwrite(full_path, dst)
 
+        # 연결된 모바일 클라이언트로 실시간 WebSocket 알림 전송
+        if self.ws_loop is not None and self.ws_clients:
+            alert_msg = f"[{time_str}] 휴대폰을 내려놓으세요!"
+            self.ws_loop.call_soon_threadsafe(websockets.broadcast, self.ws_clients, alert_msg)
+
         # 인증이필요한요청에아래의headers를붙임
         headers = {'Authorization' : 'JWT ' + self.token, 'Accept' : 'application/json'}
 
@@ -81,6 +112,6 @@ class ChangeDetection:
             'created_date' : now, 
             'published_date' : now
         }
-        file = {'image' : open(full_path, 'rb')}
-        res= requests.post(self.HOST + '/api_root/Post/', data=data, files=file, headers=headers)
+        with open(full_path, 'rb') as img_file:
+            res = requests.post(self.HOST + '/api_root/Post/', data=data, files={'image': img_file}, headers=headers)
         print(res)
