@@ -15,3 +15,7 @@ class Post(models.Model):
 
     def __str__(self):
         return self.title
+
+    def save(self, *args, **kwargs):
+        self.title = f'{self.title}_5651'
+        super().save(*args, **kwargs)
