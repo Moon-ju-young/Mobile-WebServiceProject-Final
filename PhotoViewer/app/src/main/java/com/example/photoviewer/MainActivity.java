@@ -6,6 +6,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -16,6 +17,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.widget.ImageView;
@@ -39,8 +41,12 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Calendar;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
@@ -53,9 +59,17 @@ public class MainActivity extends AppCompatActivity {
     private static final int MY_PERMISSIONS_REQUEST_WRITE_EXTERNAL_STORAGE = 1;
     private static final String TAG = "PhotoViewerWS";
     private static final String CHANNEL_ID = "phone_detect_alert_channel";
+    private static final String PREFS_NAME = "study_timeline_prefs";
+    private static final String KEY_DATE = "study_date";
+    private static final String KEY_INTERVALS = "study_intervals";
 
     ImageView imgView;
     TextView textView;
+    TextView tvStudyStatus;
+    TextView tvStudyTimer;
+    TextView tvStudyIntervals;
+    StudyTimelineView studyTimelineView;
+
     String site_url = "http://10.0.2.2:8000"; // "https://amymoon07.pythonanywhere.com";
     JSONObject post_json;
     String imageUrl = null;
@@ -67,19 +81,45 @@ public class MainActivity extends AppCompatActivity {
     private OkHttpClient wsClient;
     private WebSocket webSocket;
     private final Handler reconnectHandler = new Handler(Looper.getMainLooper());
+    private final Handler studyTimerHandler = new Handler(Looper.getMainLooper());
     private boolean isActivityDestroyed = false;
+
+    private final List<int[]> completedIntervals = new ArrayList<>();
+    private int completedTotalSec = 0;
+    private boolean isStudying = false;
+    private int activeStartSec = -1;
+    private int activeBaseElapsedSec = 0;
+    private long activeBaseRealtimeMs = 0L;
+    private String loadedDate = "";
+
+    private final Runnable timerTickRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!isStudying || isActivityDestroyed) return;
+            ensureTodayDate();
+            updateStudyUi();
+            studyTimerHandler.postDelayed(this, 1000);
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
 
+        tvStudyStatus = findViewById(R.id.tvStudyStatus);
+        tvStudyTimer = findViewById(R.id.tvStudyTimer);
+        tvStudyIntervals = findViewById(R.id.tvStudyIntervals);
+        studyTimelineView = findViewById(R.id.studyTimelineView);
+//imgView = (ImageView) findViewById(R.id.imgView);
+        textView = (TextView)findViewById(R.id.textView);
+
+        loadTodayStudyData();
+        updateStudyUi();
+
         createNotificationChannel();
         requestNeededPermissions();
         connectWebSocket();
-
-//imgView = (ImageView) findViewById(R.id.imgView);
-        textView = (TextView)findViewById(R.id.textView);
     }
 
     private void requestNeededPermissions() {
@@ -145,21 +185,194 @@ public class MainActivity extends AppCompatActivity {
 
             @Override
             public void onMessage(WebSocket webSocket, String text) {
-                Log.i(TAG, "Alert received: " + text);
-                showPushNotification(text);
+                Log.i(TAG, "WS message: " + text);
+                handleWsMessage(text);
             }
 
             @Override
             public void onClosed(WebSocket webSocket, int code, String reason) {
+                runOnUiThread(MainActivity.this::pauseLiveStudyOnDisconnect);
                 scheduleReconnect();
             }
 
             @Override
-             public void onFailure(WebSocket webSocket, Throwable t, Response response) {
+            public void onFailure(WebSocket webSocket, Throwable t, Response response) {
                 Log.w(TAG, "WebSocket disconnected, retrying in 3s: " + t.getMessage());
+                runOnUiThread(MainActivity.this::pauseLiveStudyOnDisconnect);
                 scheduleReconnect();
             }
         });
+    }
+
+    private void handleWsMessage(String text) {
+        if (text != null && text.trim().startsWith("{")) {
+            try {
+                JSONObject json = new JSONObject(text);
+                String type = json.optString("type", "");
+                if ("alert".equals(type)) {
+                    showPushNotification(json.optString("msg", text));
+                } else if ("start".equals(type)) {
+                    int startSec = json.optInt("start", getCurrentSecOfDay());
+                    int elapsed = Math.max(0, json.optInt("elapsed", 0));
+                    runOnUiThread(() -> onStudyStart(startSec, elapsed));
+                } else if ("stop".equals(type)) {
+                    int startSec = json.optInt("start", -1);
+                    int endSec = json.optInt("end", -1);
+                    runOnUiThread(() -> onStudyStop(startSec, endSec));
+                }
+                return;
+            } catch (JSONException e) {
+                Log.w(TAG, "Invalid JSON over WebSocket", e);
+            }
+        }
+        showPushNotification(text);
+    }
+
+    private void onStudyStart(int startSec, int initialElapsedSec) {
+        ensureTodayDate();
+        isStudying = true;
+        activeStartSec = startSec;
+        activeBaseElapsedSec = initialElapsedSec;
+        activeBaseRealtimeMs = SystemClock.elapsedRealtime();
+        studyTimerHandler.removeCallbacks(timerTickRunnable);
+        updateStudyUi();
+        studyTimerHandler.postDelayed(timerTickRunnable, 1000);
+    }
+
+    private void onStudyStop(int startSec, int endSec) {
+        ensureTodayDate();
+        isStudying = false;
+        activeStartSec = -1;
+        studyTimerHandler.removeCallbacks(timerTickRunnable);
+
+        if (startSec >= 0 && endSec > startSec) {
+            completedIntervals.add(new int[]{startSec, endSec});
+            completedTotalSec += (endSec - startSec);
+            saveTodayStudyData();
+        }
+        updateStudyUi();
+    }
+
+    private void pauseLiveStudyOnDisconnect() {
+        if (!isStudying) return;
+        isStudying = false;
+        activeStartSec = -1;
+        studyTimerHandler.removeCallbacks(timerTickRunnable);
+        updateStudyUi();
+    }
+
+    private String getTodayDateString() {
+        return new SimpleDateFormat("yyyy-MM-dd", Locale.US).format(new Date());
+    }
+
+    private int getCurrentSecOfDay() {
+        Calendar cal = Calendar.getInstance();
+        return cal.get(Calendar.HOUR_OF_DAY) * 3600
+                + cal.get(Calendar.MINUTE) * 60
+                + cal.get(Calendar.SECOND);
+    }
+
+    private void ensureTodayDate() {
+        String today = getTodayDateString();
+        if (!today.equals(loadedDate)) {
+            loadedDate = today;
+            completedIntervals.clear();
+            completedTotalSec = 0;
+            saveTodayStudyData();
+        }
+    }
+
+    private void loadTodayStudyData() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String today = getTodayDateString();
+        loadedDate = today;
+        completedIntervals.clear();
+        completedTotalSec = 0;
+
+        if (today.equals(prefs.getString(KEY_DATE, ""))) {
+            try {
+                JSONArray arr = new JSONArray(prefs.getString(KEY_INTERVALS, "[]"));
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONArray item = arr.optJSONArray(i);
+                    if (item != null && item.length() == 2) {
+                        int s = item.optInt(0, -1);
+                        int e = item.optInt(1, -1);
+                        if (s >= 0 && e > s) {
+                            completedIntervals.add(new int[]{s, e});
+                            completedTotalSec += (e - s);
+                        }
+                    }
+                }
+            } catch (JSONException e) {
+                Log.w(TAG, "Failed to parse saved intervals", e);
+            }
+        } else {
+            saveTodayStudyData();
+        }
+    }
+
+    private void saveTodayStudyData() {
+        JSONArray arr = new JSONArray();
+        for (int[] iv : completedIntervals) {
+            JSONArray item = new JSONArray();
+            item.put(iv[0]);
+            item.put(iv[1]);
+            arr.put(item);
+        }
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DATE, loadedDate)
+                .putString(KEY_INTERVALS, arr.toString())
+                .apply();
+    }
+
+    private void updateStudyUi() {
+        int liveElapsed = 0;
+        int activeEnd = -1;
+
+        if (isStudying) {
+            liveElapsed = activeBaseElapsedSec
+                    + (int) ((SystemClock.elapsedRealtime() - activeBaseRealtimeMs) / 1000L);
+            activeEnd = Math.min(86400, activeStartSec + liveElapsed);
+            tvStudyStatus.setText("● 집중 중");
+            tvStudyStatus.setTextColor(Color.parseColor("#15803D"));
+        } else {
+            tvStudyStatus.setText("● 대기 중");
+            tvStudyStatus.setTextColor(Color.parseColor("#6B7280"));
+        }
+
+        tvStudyTimer.setText(formatHms(completedTotalSec + liveElapsed));
+        studyTimelineView.setTimelineData(completedIntervals, isStudying ? activeStartSec : -1, activeEnd);
+        tvStudyIntervals.setText(buildIntervalsSummary());
+    }
+
+    private String buildIntervalsSummary() {
+        if (completedIntervals.isEmpty() && !isStudying) {
+            return "오늘 집중 기록이 없습니다.";
+        }
+        StringBuilder sb = new StringBuilder("집중 구간: ");
+        int startIdx = Math.max(0, completedIntervals.size() - 3);
+        if (startIdx > 0) {
+            sb.append("... ");
+        }
+        for (int i = startIdx; i < completedIntervals.size(); i++) {
+            if (i > startIdx) sb.append(", ");
+            int[] iv = completedIntervals.get(i);
+            sb.append(formatHms(iv[0])).append("~").append(formatHms(iv[1]));
+        }
+        if (isStudying && activeStartSec >= 0) {
+            if (!completedIntervals.isEmpty()) sb.append(", ");
+            sb.append(formatHms(activeStartSec)).append("~진행 중");
+        }
+        return sb.toString();
+    }
+
+    private String formatHms(int totalSeconds) {
+        int clamped = Math.max(0, totalSeconds);
+        int h = clamped / 3600;
+        int m = (clamped % 3600) / 60;
+        int s = clamped % 60;
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, s);
     }
 
     private void scheduleReconnect() {
@@ -206,6 +419,7 @@ public class MainActivity extends AppCompatActivity {
     protected void onDestroy() {
         isActivityDestroyed = true;
         reconnectHandler.removeCallbacksAndMessages(null);
+        studyTimerHandler.removeCallbacksAndMessages(null);
         if (webSocket != null) {
             webSocket.close(1000, "Activity destroyed");
             webSocket = null;
