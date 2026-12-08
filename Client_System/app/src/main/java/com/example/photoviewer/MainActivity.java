@@ -70,7 +70,7 @@ public class MainActivity extends AppCompatActivity {
     TextView tvStudyIntervals;
     StudyTimelineView studyTimelineView;
 
-    String site_url = "http://10.0.2.2:8000"; // "https://amymoon07.pythonanywhere.com";
+    String site_url = "https://amymoon07.pythonanywhere.com";  // "http://10.0.2.2:8000";
     JSONObject post_json;
     String imageUrl = null;
     Bitmap bmImg = null;
